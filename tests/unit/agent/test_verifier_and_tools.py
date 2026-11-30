@@ -190,3 +190,35 @@ def test_category_default_for_check_claim(ctx: ReviewContext) -> None:
         ctx,
     )
     assert "no static corroboration" in out
+
+
+# Regression: first live run with qwen2.5-coder:7b quoted the two-line
+# ``except:`` / ``pass`` as ``except: pass`` and a true claim was rejected.
+MULTILINE = "def f(fn):\n    try:\n        return fn()\n    except:\n        pass\n    return 0\n"
+
+
+@pytest.mark.parametrize(
+    ("evidence", "line"),
+    [
+        ("except: pass", 4),
+        ("except:\n        pass", 4),
+        ("try: return fn() except: pass", 2),
+        ("return fn() except:", 3),
+    ],
+)
+def test_evidence_collapsed_across_lines_is_grounded(evidence: str, line: int) -> None:
+    found, _ = ClaimVerifier(build_context(MULTILINE)).locate(4, evidence)
+    assert found == line
+
+
+@pytest.mark.parametrize("evidence", ["except: return None", "pass return 1", "except: raise"])
+def test_joined_matching_does_not_accept_fabrications(evidence: str) -> None:
+    found, reasons = ClaimVerifier(build_context(MULTILINE)).locate(4, evidence)
+    assert found is None
+    assert "hallucination" in reasons[0]
+
+
+def test_short_evidence_is_not_joined_across_lines() -> None:
+    source = "a = 1\nif a:\n    pass\n"
+    found, _ = ClaimVerifier(build_context(source)).locate(2, "a: pass")
+    assert found is None  # 7 characters: too short to match across line breaks

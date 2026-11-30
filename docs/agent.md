@@ -95,8 +95,18 @@ remain deterministic.
 
 The agent loop, tools, verifier, Ollama adapter and API are covered by tests
 using a deterministic scripted model (`tests/support/scripted_llm.py`) and
-`httpx.MockTransport` for the Ollama HTTP protocol. **The agent has not yet been
-evaluated against a live model in this repository's CI.** Review quality with
-`qwen2.5-coder:7b` should be measured once Ollama is available, ideally as an
-AI-precision benchmark over `benchmarks/` that compares AI claims with the
-labels.
+`httpx.MockTransport` for the Ollama HTTP protocol.
+
+**First live run** (`qwen2.5-coder:7b` on Windows, `examples/buggy_inventory.py`):
+status `completed`, 8 steps, 7 tool calls, 2 claims. The hard-coded secret was
+**corroborated**. A true claim about the bare `except: pass` was **wrongly
+rejected**: the model quoted the two-line `except:` / `pass` as one line, and
+verification compared line by line. The verifier now also matches evidence
+against consecutive source lines joined together (at least 8 characters, and the
+match must start on the anchored line). Regression tests cover both the fix and
+fabricated variants that must still be rejected.
+
+Observations from that run: the 7B model reported only 2 of the file's ~15
+defects and reached its final step before finishing. Before treating AI review
+quality as measured, the next step is an AI-precision/recall benchmark over
+`benchmarks/` that compares verified claims with the labels.

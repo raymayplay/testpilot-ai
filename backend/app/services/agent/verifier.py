@@ -31,6 +31,8 @@ _WHITESPACE = re.compile(r"\s+")
 _LINE_PREFIX = re.compile(r"^\s*\d+\s*[|:]\s?")
 _MIN_EVIDENCE_CHARS = 4
 _SEARCH_WINDOW = 3
+_MIN_JOINED_EVIDENCE_CHARS = 8  # stricter: joined matching spans lines, so guard short text
+_MAX_JOINED_LINES = 12
 _PLAUSIBLE_CAP = 0.6
 _CORROBORATED_FLOOR = 0.75
 
@@ -73,18 +75,45 @@ class ClaimVerifier:
             piece in self._norm_lines[start - 1 + offset] for offset, piece in enumerate(wanted)
         )
 
+    def _joined_match_at(self, start: int, joined: str) -> bool:
+        """Whether ``joined`` occurs in the source when lines are joined, *beginning* on ``start``.
+
+        Models often collapse multi-line code onto one line (``except: pass`` for
+        ``except:`` + ``pass``). Line breaks are treated as whitespace.
+        """
+        first = self._norm_lines[start - 1]
+        if not first:
+            return False
+        window = " ".join(
+            line for line in self._norm_lines[start - 1 : start - 1 + _MAX_JOINED_LINES] if line
+        )
+        index = window.find(joined)
+        return 0 <= index < len(first)
+
+    def _candidates(self, lines: range, wanted: list[str], joined: str | None) -> list[int]:
+        exact = [n for n in lines if self._matches_at(n, wanted)]
+        if exact or joined is None:
+            return exact
+        return [n for n in lines if self._joined_match_at(n, joined)]
+
     def locate(self, claim_line: int, evidence: str) -> tuple[int | None, list[str]]:
-        """Find where ``evidence`` occurs, preferring lines near ``claim_line``."""
+        """Find where ``evidence`` occurs, preferring lines near ``claim_line``.
+
+        Line-by-line matching is tried first. If it fails, the evidence is matched
+        against consecutive source lines joined together.
+        """
         wanted = evidence_lines(evidence)
         if not wanted or sum(len(w) for w in wanted) < _MIN_EVIDENCE_CHARS:
             return None, ["evidence is empty or too short to verify"]
+        joined = " ".join(wanted)
+        joined_or_none = joined if len(joined) >= _MIN_JOINED_EVIDENCE_CHARS else None
         lo = max(1, claim_line - self._window)
         hi = min(len(self._norm_lines), claim_line + self._window)
-        nearby = [n for n in range(lo, hi + 1) if self._matches_at(n, wanted)]
+        nearby = self._candidates(range(lo, hi + 1), wanted, joined_or_none)
         if nearby:
             best = min(nearby, key=lambda n: abs(n - claim_line))
             return best, [f"evidence found at line {best}"]
-        anywhere = [n for n in range(1, len(self._norm_lines) + 1) if self._matches_at(n, wanted)]
+        anywhere = self._candidates(range(1, len(self._norm_lines) + 1), wanted, joined_or_none)
         if anywhere:
             best = min(anywhere, key=lambda n: abs(n - claim_line))
             return best, [f"evidence found at line {best}; claimed line {claim_line} corrected"]
