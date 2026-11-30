@@ -18,6 +18,15 @@ class ErrorResponse(BaseModel):
     error: ErrorDetail
 
 
+class LLMStatus(BaseModel):
+    """Availability of the local model used by the review agent."""
+
+    provider: str | None
+    model: str | None
+    available: bool
+    detail: str
+
+
 class HealthResponse(BaseModel):
     """Liveness / readiness information."""
 
@@ -25,3 +34,4 @@ class HealthResponse(BaseModel):
     version: str
     environment: str
     tools: dict[str, bool]
+    llm: LLMStatus

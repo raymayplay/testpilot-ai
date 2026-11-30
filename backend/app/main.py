@@ -12,7 +12,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 
 from app import __version__
-from app.api.routes import analysis, health
+from app.api.routes import analysis, health, review
 from app.core.config import Settings, get_settings
 from app.core.exceptions import TestPilotError
 from app.core.logging import configure_logging, get_logger
@@ -61,6 +61,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     _register_exception_handlers(application)
     application.include_router(health.router, prefix=settings.api_prefix)
     application.include_router(analysis.router, prefix=settings.api_prefix)
+    application.include_router(review.router, prefix=settings.api_prefix)
     return application
 
 

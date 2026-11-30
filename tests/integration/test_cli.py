@@ -39,3 +39,34 @@ def test_fail_on_threshold(capsys) -> None:
 def test_missing_file_is_usage_error(capsys, tmp_path: Path) -> None:
     assert main([str(tmp_path / "missing.py")]) == EXIT_ERROR
     assert "error:" in capsys.readouterr().err
+
+
+def test_agent_flag_degrades_gracefully_without_model(capsys, monkeypatch) -> None:
+    from app.core.config import get_settings  # noqa: PLC0415
+
+    monkeypatch.setenv("TESTPILOT_LLM_PROVIDER", "disabled")
+    get_settings.cache_clear()
+    try:
+        code = main(
+            [str(EXAMPLES / "buggy_inventory.py"), "--agent", "--no-pylint", "--fail-on", "high"]
+        )
+    finally:
+        get_settings.cache_clear()
+    out = capsys.readouterr().out
+    assert code == EXIT_FINDINGS  # gate still uses the static findings
+    assert "status llm_unavailable" in out
+    assert "Quality score" in out
+
+
+def test_agent_json_output(capsys, monkeypatch) -> None:
+    from app.core.config import get_settings  # noqa: PLC0415
+
+    monkeypatch.setenv("TESTPILOT_LLM_PROVIDER", "disabled")
+    get_settings.cache_clear()
+    try:
+        main([str(EXAMPLES / "clean_module.py"), "--agent", "--json", "--no-pylint"])
+    finally:
+        get_settings.cache_clear()
+    report = json.loads(capsys.readouterr().out)
+    assert report["status"] == "llm_unavailable"
+    assert report["static_report"]["filename"] == "clean_module.py"
