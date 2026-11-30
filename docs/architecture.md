@@ -47,12 +47,14 @@ request ─► size check ─► parse ─┬─► native AST rules ───�
 | Module | Responsibility |
 |---|---|
 | `syntax.py` | Parse once; convert `SyntaxError`/`RecursionError` into `TP001` |
-| `ast_rules.py` | 14 pure rule functions implementing TP101–TP306; a crashing rule is isolated and reported |
+| `ast_rules.py` | 18 pure rule functions implementing TP101–TP306; a crashing rule is isolated and reported |
 | `complexity.py` | Per-function metrics and threshold rules TP401–TP404 |
 | `ruff_runner.py`, `pylint_runner.py` | Build the command, run it, parse JSON, map to canonical rules |
 | `_subprocess.py` | The only place a process is spawned: argv-only, timeout, scrubbed env |
 | `rules.py` | Canonical rule registry: severity, category, suggestion, external-code mapping |
-| `engine.py` | Orchestration, concurrency, de-duplication, scoring |
+| `flow.py` | Conservative control-flow reasoning ("can execution fall through?") |
+| `suppressions.py` | `# noqa` / `# pylint: disable` / `# testpilot: ignore` across tools |
+| `engine.py` | Orchestration, concurrency, span-aware de-duplication, native-authoritative filtering, scoring |
 
 ### Why canonical rules?
 
@@ -77,7 +79,7 @@ the report always shows which analysers actually contributed.
 
 | Milestone | Component | Notes |
 |---|---|---|
-| 3 | `services/ai/` | `LLMProvider` protocol, Ollama adapter, schema-validated JSON output, retry on invalid JSON |
+| 3 ✅ | `services/llm/`, `services/agent/` | Delivered; see [agent.md](agent.md) |
 | 4 | `services/testgen/` | Prompting for edge/boundary/invalid-input tests; generated tests are AST-validated |
 | 5 | `services/sandbox/` | Docker: `--network none`, CPU/memory/pids limits, read-only rootfs, non-root, tmpfs workdir |
 | 6 | `services/coverage/` | Coverage.py inside the sandbox; function- and branch-level gaps |

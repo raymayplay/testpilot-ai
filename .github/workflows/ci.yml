@@ -45,6 +45,11 @@ jobs:
       - name: Tests with coverage
         run: pytest --cov --cov-report=term --cov-report=xml --cov-fail-under=90
 
+      - name: Accuracy benchmark (full pipeline)
+        run: |
+          testpilot-benchmark benchmarks/corpus --full --min-precision 0.95 --min-recall 0.95
+          testpilot-benchmark benchmarks/holdout --full --min-precision 0.95 --min-recall 0.95
+
       - name: Self-analysis quality gate
         # TestPilot must not report critical/high issues in its own code.
         run: |

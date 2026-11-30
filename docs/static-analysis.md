@@ -24,16 +24,22 @@ into the native finding when they report the same issue on the same line.
 | `TP211` | `redefined-builtin` | low | suspicious | Pylint `redefined-builtin` |
 | `TP212` | `control-flow-in-finally` | high | logic | Ruff `B012`, Pylint `lost-exception`, Pylint `return-in-finally` |
 | `TP213` | `function-redefined` | medium | logic | Ruff `F811`, Pylint `function-redefined` |
+| `TP214` | `inconsistent-return` ¹ | medium | logic | Pylint `inconsistent-return-statements` |
+| `TP215` | `unreachable-except-handler` | medium | logic | Pylint `bad-except-order` |
+| `TP216` | `modified-during-iteration` | high | logic | Pylint `modified-iterating-list`, Pylint `modified-iterating-dict`, Pylint `modified-iterating-set` |
+| `TP217` | `raise-not-implemented` | high | logic | Ruff `F901`, Pylint `notimplemented-raised` |
 | `TP301` | `eval-used` | high | security | Ruff `S307`, Pylint `eval-used` |
 | `TP302` | `exec-used` | high | security | Ruff `S102`, Pylint `exec-used` |
 | `TP303` | `subprocess-shell` | high | security | Ruff `S602` |
 | `TP304` | `os-system` | high | security | Ruff `S605` |
 | `TP305` | `unsafe-deserialization` | high | security | Ruff `S301` |
-| `TP306` | `hardcoded-secret` | high | security | Ruff `S105`, Ruff `S106` |
+| `TP306` | `hardcoded-secret` ¹ | high | security | Ruff `S105`, Ruff `S106` |
 | `TP401` | `high-complexity` | medium | complexity | — |
 | `TP402` | `too-many-arguments` | low | complexity | — |
 | `TP403` | `deep-nesting` | low | complexity | — |
 | `TP404` | `long-function` | low | complexity | — |
+
+¹ Native-authoritative: external findings for this rule are kept only when TestPilot's stricter native rule confirms them (see below).
 
 External findings without a native equivalent keep the tool's own code (for
 example Ruff `B904` or Pylint `R1710`) and receive a severity from
@@ -57,10 +63,51 @@ to ignore it, so ambiguous patterns are deliberately skipped:
   setters, `@overload` and `@func.register` are exempt.
 * **Hard-coded secrets (TP306)** match variable, attribute and keyword names
   ending in password/secret/token/api_key/… and assigned a non-empty string
-  literal. Entropy analysis is not performed.
-* **Unreachable code (TP207)** is detected within a single block after
-  `return/raise/break/continue`. Whole-function control-flow-graph reachability
-  is planned for Milestone 2.
+  literal. Template placeholders (`${VAR}`, `<your-token>`, `{{ x }}`, `xxxx`)
+  and upper-case label constants whose value is their own name (`TOKEN = "token"`)
+  are ignored. Entropy analysis is not performed.
+* **Control flow (TP207, TP214)** uses `flow.py`, a conservative "can execution
+  fall through?" analysis covering `if/else`, `try/except/else/finally`, `with`,
+  `while True` without `break`, exhaustive `match`, `for ... else`, `assert False`
+  and non-returning calls (`sys.exit`, `os._exit`, `pytest.fail`, ...). Unknown
+  constructs are assumed to fall through, so the rules stay silent rather than guess.
+  A user-defined function that always raises is not known to be non-returning.
+* **Inconsistent return (TP214)** ignores generators, bare `return` and explicit
+  `return None`.
+* **Unreachable `except` (TP215)** only resolves *builtin* exception classes;
+  user-defined hierarchies are unknown statically and never flagged.
+* **Modified during iteration (TP216)** covers `append/remove/pop/insert/clear/add/
+  discard/update/...`, `del x[k]` and `x += ...` on the iterated collection
+  (including `d.keys()/values()/items()`). A mutation immediately followed by
+  `break`/`return`/`raise` is safe and not flagged. Iterating a copy
+  (`list(x)`, `x[:]`) is not flagged.
+
+## Inline suppressions
+
+| Comment | Suppresses |
+|---|---|
+| `# testpilot: ignore` | every finding on the line |
+| `# testpilot: ignore[TP101, TP302]` | the listed native rules |
+| `# noqa` / `# noqa: F401, E501` | everything / the listed Ruff codes |
+| `# pylint: disable=unused-import` | the listed Pylint symbols (`all` = everything) |
+
+Codes resolve through the canonical registry, so `# noqa: F401` also hides
+TestPilot's `TP101` and Pylint's `W0611` for the same import. Syntax errors
+cannot be suppressed. The number hidden is reported as
+`summary.suppressed_findings`; send `options.respect_suppressions=false` to see
+everything.
+
+## Cross-tool merging
+
+1. Same canonical rule on the same line: merged.
+2. Same canonical rule from *different* tools with overlapping source spans:
+   merged. Tools anchor differently; for example, Pylint reports a duplicate
+   dict key on the `{` line and TestPilot on the key.
+3. **Native-authoritative rules** (marked ¹): an external finding that the
+   native rule did not confirm is discarded when the native analyser ran
+   successfully, and counted in `summary.overridden_external_findings`.
+   Examples: Ruff `S105` flags `TOKEN_URL = "https://..."`, and Pylint `R1710`
+   flags functions that always return `None` because one path says `return None`.
 
 ## Complexity metrics
 
