@@ -25,13 +25,15 @@ from dataclasses import dataclass
 from app.core.logging import get_logger
 from app.schemas.analysis import Finding, ToolStatus
 from app.services.static_analysis.base import AnalyzerResult, native_finding, timed
+from app.services.static_analysis.flow import can_fall_off_end, interrupts
 
 ANALYZER_NAME = "testpilot-ast"
 logger = get_logger(__name__)
 
 FunctionNode = ast.FunctionDef | ast.AsyncFunctionDef
 _SCOPE_NODES = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)
-_TERMINATORS = (ast.Return, ast.Raise, ast.Continue, ast.Break)
+_LOOPS = (ast.For, ast.AsyncFor, ast.While)
+_TRY_TYPES = (ast.Try, ast.TryStar) if hasattr(ast, "TryStar") else (ast.Try,)
 
 
 @dataclass(frozen=True, slots=True)
@@ -215,6 +217,66 @@ def _local_assignments(func: FunctionNode) -> Iterator[tuple[str, ast.AST]]:
             yield node.name, node
 
 
+def _own_loads(scope: ast.AST) -> set[str]:
+    """Names read directly in ``scope`` (augmented assignment counts as a read)."""
+    names: set[str] = set()
+    for node in _walk_scope(scope):
+        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load | ast.Del):
+            names.add(node.id)
+        elif isinstance(node, ast.AugAssign) and isinstance(node.target, ast.Name):
+            names.add(node.target.id)
+    return names
+
+
+def _own_bindings(scope: ast.AST) -> set[str]:
+    """Names bound locally in ``scope``, excluding ``global``/``nonlocal`` declarations."""
+    names: set[str] = set()
+    if isinstance(scope, FunctionNode | ast.Lambda):
+        a = scope.args
+        params = [*a.posonlyargs, *a.args, *a.kwonlyargs, *(x for x in (a.vararg, a.kwarg) if x)]
+        names |= {p.arg for p in params}
+    declared: set[str] = set()
+    for node in _walk_scope(scope):
+        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
+            names.add(node.id)
+        elif isinstance(node, FunctionNode | ast.ClassDef):
+            names.add(node.name)
+        elif isinstance(node, ast.Import | ast.ImportFrom):
+            names |= {a.asname or a.name.split(".", 1)[0] for a in node.names}
+        elif isinstance(node, ast.ExceptHandler) and node.name:
+            names.add(node.name)
+        elif isinstance(node, ast.Global | ast.Nonlocal):
+            declared |= set(node.names)
+    return names - declared
+
+
+def _nested_scopes(scope: ast.AST) -> Iterator[ast.AST]:
+    return (node for node in _walk_scope(scope) if isinstance(node, _SCOPE_NODES))
+
+
+def _free_names(scope: ast.AST) -> set[str]:
+    """Names that ``scope`` (or scopes nested in it) read from an enclosing function.
+
+    A nested function that rebinds a name locally does not read the outer one,
+    which is what made the old module-wide "any load counts" rule miss
+    ``result = 10`` when an inner function had its own ``result``. Class bodies
+    do not create closures, so names their methods read pass straight through.
+    """
+    bindings = _own_bindings(scope)
+    reads = _own_loads(scope) - bindings
+    for child in _nested_scopes(scope):
+        child_free = _free_names(child)
+        reads |= child_free if isinstance(scope, ast.ClassDef) else child_free - bindings
+    return reads
+
+
+def _names_used_by_function(func: FunctionNode) -> set[str]:
+    used = _own_loads(func)
+    for child in _nested_scopes(func):
+        used |= _free_names(child)
+    return used
+
+
 def check_unused_variables(tree: ast.Module, _ctx: RuleContext) -> Iterator[Finding]:
     """TP102: a local variable is assigned but never read."""
     for func in ast.walk(tree):
@@ -227,7 +289,7 @@ def check_unused_variables(tree: ast.Module, _ctx: RuleContext) -> Iterator[Find
         excluded = _function_level_names(func, ast.Global) | _function_level_names(
             func, ast.Nonlocal
         )
-        used = _loaded_names(func)
+        used = _names_used_by_function(func)
         reported: set[str] = set()
         for name, node in _local_assignments(func):
             if name in used or name in excluded or name in reported or name.startswith("_"):
@@ -361,16 +423,202 @@ def _statement_blocks(tree: ast.AST) -> Iterator[list[ast.stmt]]:
                 yield block
 
 
+def _describe_exit(stmt: ast.stmt) -> str:
+    if isinstance(stmt, ast.Return | ast.Raise | ast.Break | ast.Continue):
+        return f"'{type(stmt).__name__.lower()}'"
+    if isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Call):
+        return f"'{_call_name(stmt.value)}()', which never returns"
+    if isinstance(stmt, ast.While):
+        return "an infinite loop with no 'break'"
+    return f"a '{type(stmt).__name__.lower()}' statement whose every path exits"
+
+
 def check_unreachable_code(tree: ast.Module, _ctx: RuleContext) -> Iterator[Finding]:
-    """TP207: statements following return/raise/break/continue in the same block."""
+    """TP207: a statement following one that never completes normally.
+
+    Uses control-flow reasoning (``flow.interrupts``), so it also catches code
+    after an if/else whose branches all return, after ``sys.exit()``, after
+    ``while True`` without ``break`` and after an exhaustive ``match``.
+    """
     for block in _statement_blocks(tree):
         for index, stmt in enumerate(block[:-1]):
-            if isinstance(stmt, _TERMINATORS):
-                keyword = type(stmt).__name__.lower()
+            if interrupts(stmt):
                 yield _finding_at(
-                    "TP207", f"Code after '{keyword}' can never be executed.", block[index + 1]
+                    "TP207",
+                    f"Code after {_describe_exit(stmt)} can never be executed.",
+                    block[index + 1],
                 )
                 break
+
+
+def _returns_value(func: FunctionNode) -> bool:
+    return any(
+        isinstance(node, ast.Return) and node.value is not None and not _is_none(node.value)
+        for node in _walk_scope(func)
+    )
+
+
+def _is_generator(func: FunctionNode) -> bool:
+    return any(isinstance(node, ast.Yield | ast.YieldFrom) for node in _walk_scope(func))
+
+
+def check_inconsistent_returns(tree: ast.Module, _ctx: RuleContext) -> Iterator[Finding]:
+    """TP214: a function returns a value on some paths but can fall off the end."""
+    for func in ast.walk(tree):
+        if (
+            isinstance(func, FunctionNode)
+            and _returns_value(func)
+            and not _is_generator(func)
+            and can_fall_off_end(func)
+        ):
+            yield _finding_at(
+                "TP214",
+                f"'{func.name}' returns a value on some paths but can reach the end of the "
+                "function and implicitly return None.",
+                func,
+            )
+
+
+def _builtin_exception(node: ast.expr) -> type[BaseException] | None:
+    if not isinstance(node, ast.Name):
+        return None
+    obj = getattr(builtins, node.id, None)
+    return obj if isinstance(obj, type) and issubclass(obj, BaseException) else None
+
+
+def _handler_classes(handler: ast.ExceptHandler) -> list[type[BaseException]] | None:
+    """Builtin exception classes caught by ``handler``; ``None`` if any are unknown."""
+    if handler.type is None:
+        return None
+    nodes = handler.type.elts if isinstance(handler.type, ast.Tuple) else [handler.type]
+    classes = [_builtin_exception(n) for n in nodes]
+    return None if any(c is None for c in classes) else classes  # type: ignore[return-value]
+
+
+def check_except_order(tree: ast.Module, _ctx: RuleContext) -> Iterator[Finding]:
+    """TP215: an ``except`` clause can never run because an earlier one catches a base class.
+
+    Only builtin exception classes are resolved; user-defined hierarchies are
+    unknown statically, so handlers involving them are never flagged.
+    """
+    for node in ast.walk(tree):
+        if not isinstance(node, _TRY_TYPES):
+            continue
+        caught: list[type[BaseException]] = []
+        for handler in node.handlers:
+            classes = _handler_classes(handler)
+            if not classes:
+                continue
+            shadowing = [next((e for e in caught if issubclass(c, e)), None) for c in classes]
+            if caught and all(shadowing):
+                names = ", ".join(c.__name__ for c in classes)
+                earlier = shadowing[0].__name__  # type: ignore[union-attr]
+                yield _finding_at(
+                    "TP215",
+                    f"Handler for {names} is unreachable: {earlier} is already caught "
+                    "by an earlier clause.",
+                    handler,
+                )
+            caught.extend(classes)
+
+
+_MUTATORS = frozenset(
+    {
+        "append",
+        "extend",
+        "insert",
+        "remove",
+        "pop",
+        "popitem",
+        "clear",
+        "add",
+        "discard",
+        "update",
+        "setdefault",
+    }
+)
+_VIEW_METHODS = frozenset({"keys", "values", "items"})
+
+
+def _iteration_target(loop: ast.For | ast.AsyncFor) -> ast.expr | None:
+    """The collection a loop iterates directly (``xs`` or ``d`` in ``d.items()``)."""
+    it = loop.iter
+    if (
+        isinstance(it, ast.Call)
+        and isinstance(it.func, ast.Attribute)
+        and it.func.attr in _VIEW_METHODS
+        and not it.args
+    ):
+        it = it.func.value
+    return it if _is_simple_reference(it) else None
+
+
+def _mutates(stmt: ast.stmt, target: str) -> bool:
+    """Whether ``stmt`` resizes ``target`` (compared as source text, ignoring ctx)."""
+    for node in [stmt, *_walk_scope(stmt)]:
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr in _MUTATORS
+            and ast.unparse(node.func.value) == target
+        ):
+            return True
+        if isinstance(node, ast.Delete) and any(
+            isinstance(t, ast.Subscript) and ast.unparse(t.value) == target for t in node.targets
+        ):
+            return True
+        if isinstance(node, ast.AugAssign) and ast.unparse(node.target) == target:
+            return True
+    return False
+
+
+def _exits_after(rest: list[ast.stmt], loop_depth: int) -> bool:
+    return any(
+        isinstance(s, ast.Return | ast.Raise) or (isinstance(s, ast.Break) and loop_depth == 0)
+        for s in rest
+    )
+
+
+def _unsafe_mutations(block: list[ast.stmt], target: str, depth: int = 0) -> Iterator[ast.stmt]:
+    """Statements mutating ``target`` that are not followed by leaving the loop."""
+    for index, stmt in enumerate(block):
+        if isinstance(stmt, _SCOPE_NODES) or _exits_after(block[index + 1 :], depth):
+            continue
+        nested = [b for f in ("body", "orelse", "finalbody") if (b := getattr(stmt, f, None))]
+        nested += [h.body for h in getattr(stmt, "handlers", None) or []]
+        nested += [c.body for c in getattr(stmt, "cases", None) or []]
+        if nested:
+            inner_depth = depth + isinstance(stmt, _LOOPS)
+            for child in nested:
+                yield from _unsafe_mutations(child, target, inner_depth)
+        elif not isinstance(stmt, ast.Return | ast.Raise) and _mutates(stmt, target):
+            yield stmt
+
+
+def check_modified_during_iteration(tree: ast.Module, _ctx: RuleContext) -> Iterator[Finding]:
+    """TP216: a collection is resized while a ``for`` loop iterates over it."""
+    for loop in ast.walk(tree):
+        if not isinstance(loop, ast.For | ast.AsyncFor):
+            continue
+        target = _iteration_target(loop)
+        if target is None:
+            continue
+        name = ast.unparse(target)
+        for stmt in _unsafe_mutations(loop.body, name):
+            yield _finding_at(
+                "TP216", f"'{name}' is modified while it is being iterated over.", stmt
+            )
+
+
+def check_raise_not_implemented(tree: ast.Module, _ctx: RuleContext) -> Iterator[Finding]:
+    """TP217: ``raise NotImplemented`` (a sentinel, not an exception)."""
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Raise) and node.exc is not None:
+            exc = node.exc.func if isinstance(node.exc, ast.Call) else node.exc
+            if isinstance(exc, ast.Name) and exc.id == "NotImplemented":
+                yield _finding_at(
+                    "TP217", "'raise NotImplemented' raises TypeError at runtime.", node
+                )
 
 
 def _constant_truthiness(node: ast.expr) -> bool | None:
@@ -597,10 +845,27 @@ _SECRET_NAME = re.compile(
 )
 
 
+_PLACEHOLDER = re.compile(
+    r"\$\{[^}]+\}|\$[A-Za-z_]\w*|<[^>]+>|\{\{[^}]+\}\}|%\([^)]+\)s|x+|\*+|\.\.\.",
+    re.IGNORECASE,
+)
+_PLACEHOLDER_WORDS = re.compile(r"\byour[-_ ]|placeholder|\bexample\b", re.IGNORECASE)
+
+
+def _is_placeholder(name: str, value: str) -> bool:
+    """Template variables, ``<your-token>`` hints and label constants (``TOKEN = "token"``)."""
+    if _PLACEHOLDER.fullmatch(value) or _PLACEHOLDER_WORDS.search(value):
+        return True
+    # Upper-case constants whose value is their own name are field labels, not secrets.
+    lowered = name.lower()
+    return name.isupper() and value.lower() in {lowered, lowered.rsplit("_", 1)[-1]}
+
+
 def _looks_like_secret(name: str, value: ast.expr | None) -> bool:
     if not (isinstance(value, ast.Constant) and isinstance(value.value, str)):
         return False
-    return bool(value.value.strip()) and bool(_SECRET_NAME.search(name))
+    text = value.value.strip()
+    return bool(text) and bool(_SECRET_NAME.search(name)) and not _is_placeholder(name, text)
 
 
 def _secret_candidates(tree: ast.Module) -> Iterator[tuple[str, ast.expr | None, ast.AST]]:
@@ -635,6 +900,10 @@ RULES: tuple[Rule, ...] = (
     check_comparisons,
     check_assert_tuple,
     check_unreachable_code,
+    check_inconsistent_returns,
+    check_except_order,
+    check_modified_during_iteration,
+    check_raise_not_implemented,
     check_constant_conditions,
     check_duplicate_dict_keys,
     check_redefined_builtins,

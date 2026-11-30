@@ -164,3 +164,38 @@ def test_size_limit_counts_bytes_not_characters() -> None:
 def test_settings_reject_inverted_complexity_thresholds() -> None:
     with pytest.raises(ValueError, match="complexity_high_threshold"):
         Settings(_env_file=None, complexity_medium_threshold=20, complexity_high_threshold=10)
+
+
+def test_merge_by_overlapping_span_across_tools() -> None:
+    """Pylint anchors a duplicate key on the '{' line; TestPilot on the key itself."""
+    native = _finding("duplicate-dict-key", 35, "testpilot-ast")
+    pylint = _finding("duplicate-dict-key", 32, "pylint").model_copy(update={"end_line": 36})
+    merged = merge_findings([[native], [pylint]])
+    assert len(merged) == 1
+    assert merged[0].detected_by == ["testpilot-ast", "pylint"]
+
+
+def test_same_tool_findings_never_merge_by_overlap() -> None:
+    outer = _finding("x", 1, "ruff").model_copy(update={"end_line": 10})
+    inner = _finding("x", 5, "ruff")
+    assert len(merge_findings([[outer, inner]])) == 2
+
+
+def test_native_authoritative_rules_drop_unconfirmed_external() -> None:
+    from app.services.static_analysis.engine import drop_unconfirmed_external  # noqa: PLC0415
+
+    ruff_only = _finding("hardcoded-secret", 1, "ruff")
+    confirmed = _finding("hardcoded-secret", 2, "testpilot-ast")
+    other = _finding("ruff:B904", 3, "ruff")
+    kept, dropped = drop_unconfirmed_external([ruff_only, confirmed, other])
+    assert kept == [confirmed, other]
+    assert dropped == 1
+
+
+def test_overridden_count_is_reported(settings: Settings) -> None:
+    ruff = FakeTool("ruff", [_finding("hardcoded-secret", 1, "ruff")])
+    report = _service(settings, ruff, FakeTool("pylint")).analyze(
+        StaticAnalysisRequest(source_code='TOKEN_URL = "https://x/token"\n')
+    )
+    assert report.findings == []
+    assert report.summary.overridden_external_findings == 1

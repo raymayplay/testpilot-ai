@@ -40,6 +40,8 @@ from app.services.static_analysis.base import AnalyzerResult
 from app.services.static_analysis.complexity import ComplexityAnalyzer, ComplexityThresholds
 from app.services.static_analysis.pylint_runner import PylintAnalyzer
 from app.services.static_analysis.ruff_runner import RuffAnalyzer
+from app.services.static_analysis.rules import NATIVE_AUTHORITATIVE
+from app.services.static_analysis.suppressions import apply_suppressions
 from app.services.static_analysis.syntax import parse_source
 
 logger = get_logger(__name__)
@@ -62,26 +64,60 @@ _GRADE_BOUNDARIES: tuple[tuple[float, str], ...] = (
 )
 
 
+def _span(finding: Finding) -> tuple[int, int]:
+    return finding.line, max(finding.end_line or finding.line, finding.line)
+
+
+def _spans_overlap(a: Finding, b: Finding) -> bool:
+    a_start, a_end = _span(a)
+    b_start, b_end = _span(b)
+    return a_start <= b_end and b_start <= a_end
+
+
+def _find_equivalent(candidates: list[Finding], finding: Finding) -> Finding | None:
+    """An already-merged finding describing the same defect, if any.
+
+    Exact ``(canonical_rule, line)`` matches always merge. Otherwise findings
+    with the same canonical rule from *different* tools merge when their source
+    spans overlap. Tools anchor differently (Pylint puts a duplicate dict key on
+    the ``{`` line, TestPilot on the key itself), and a tool's own findings
+    are never merged with each other.
+    """
+    overlap: Finding | None = None
+    for existing in candidates:
+        if existing.line == finding.line:
+            return existing
+        if (
+            overlap is None
+            and not set(finding.detected_by) & set(existing.detected_by)
+            and _spans_overlap(existing, finding)
+        ):
+            overlap = existing
+    return overlap
+
+
 def merge_findings(groups: Iterable[Iterable[Finding]]) -> list[Finding]:
     """Merge equivalent findings across analysers.
 
     ``groups`` must be ordered by precedence: the first finding seen for a
-    given ``dedup_key`` becomes the primary record.
+    defect becomes the primary record, and later equivalents only add their
+    tool to ``detected_by`` (and a suggestion if the primary has none).
     """
-    merged: dict[tuple[str, int], Finding] = {}
+    by_rule: dict[str, list[Finding]] = {}
     for group in groups:
         for finding in group:
-            key = finding.dedup_key
-            existing = merged.get(key)
+            candidates = by_rule.setdefault(finding.canonical_rule, [])
+            existing = _find_equivalent(candidates, finding)
             if existing is None:
-                merged[key] = finding.model_copy(deep=True)
+                candidates.append(finding.model_copy(deep=True))
                 continue
             for tool in finding.detected_by:
                 if tool not in existing.detected_by:
                     existing.detected_by.append(tool)
             if existing.suggestion is None and finding.suggestion:
                 existing.suggestion = finding.suggestion
-    return sorted(merged.values(), key=lambda f: (f.severity.rank, f.line, f.column, f.rule_id))
+    merged = [f for findings in by_rule.values() for f in findings]
+    return sorted(merged, key=lambda f: (f.severity.rank, f.line, f.column, f.rule_id))
 
 
 def quality_score(findings: Iterable[Finding]) -> float:
@@ -95,7 +131,19 @@ def grade_for(score: float) -> str:
     return next(grade for boundary, grade in _GRADE_BOUNDARIES if score >= boundary)
 
 
-def summarize(findings: list[Finding]) -> AnalysisSummary:
+def drop_unconfirmed_external(
+    findings: list[Finding], native_source: str = "testpilot-ast"
+) -> tuple[list[Finding], int]:
+    """Remove external-only findings for rules where the native rule is authoritative."""
+    kept = [
+        f
+        for f in findings
+        if f.canonical_rule not in NATIVE_AUTHORITATIVE or native_source in f.detected_by
+    ]
+    return kept, len(findings) - len(kept)
+
+
+def summarize(findings: list[Finding], suppressed: int = 0, overridden: int = 0) -> AnalysisSummary:
     """Aggregate counts by severity and category and compute the score."""
     by_severity = dict.fromkeys(Severity, 0)
     by_category = dict.fromkeys(Category, 0)
@@ -109,6 +157,8 @@ def summarize(findings: list[Finding]) -> AnalysisSummary:
         by_category=by_category,
         quality_score=score,
         grade=grade_for(score),
+        suppressed_findings=suppressed,
+        overridden_external_findings=overridden,
     )
 
 
@@ -195,6 +245,13 @@ class StaticAnalysisService:
             )
 
         findings = merge_findings(r.findings for r in results)
+        overridden = 0
+        ast_ok = any(r.name == self._ast.name and r.status is ToolStatus.OK for r in results)
+        if ast_ok:
+            findings, overridden = drop_unconfirmed_external(findings, self._ast.name)
+        suppressed: list[Finding] = []
+        if request.options.respect_suppressions:
+            findings, suppressed = apply_suppressions(findings, source)
         logger.info(
             "Analysed %s (%d bytes): %d findings",
             filename,
@@ -206,7 +263,7 @@ class StaticAnalysisService:
             filename=filename,
             created_at=datetime.now(UTC),
             syntax_valid=parsed.ok,
-            summary=summarize(findings),
+            summary=summarize(findings, suppressed=len(suppressed), overridden=overridden),
             findings=findings,
             metrics=metrics,
             tools=[r.to_tool_run() for r in results],

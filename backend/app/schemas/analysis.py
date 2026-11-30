@@ -76,6 +76,10 @@ class AnalysisOptions(BaseModel):
 
     enable_ruff: bool | None = None
     enable_pylint: bool | None = None
+    respect_suppressions: bool = Field(
+        default=True,
+        description="Honour '# noqa', '# pylint: disable=' and '# testpilot: ignore' comments.",
+    )
 
 
 class StaticAnalysisRequest(BaseModel):
@@ -175,6 +179,14 @@ class AnalysisSummary(BaseModel):
     by_category: dict[Category, int]
     quality_score: float = Field(ge=0, le=100)
     grade: str = Field(pattern=r"^[A-F]$")
+    suppressed_findings: int = Field(
+        default=0, ge=0, description="Findings hidden by inline suppression comments."
+    )
+    overridden_external_findings: int = Field(
+        default=0,
+        ge=0,
+        description="External findings discarded because a stricter native rule rejected them.",
+    )
 
 
 class StaticAnalysisReport(BaseModel):

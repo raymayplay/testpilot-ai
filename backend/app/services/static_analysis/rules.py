@@ -129,6 +129,34 @@ NATIVE_RULES: dict[str, RuleSpec] = {
         Category.LOGIC,
         "A later definition replaces the earlier one; rename or remove the duplicate.",
     ),
+    "TP214": RuleSpec(
+        "inconsistent-return",
+        Severity.MEDIUM,
+        Category.LOGIC,
+        "Some paths return a value but others fall off the end and return None implicitly; "
+        "add an explicit return (or raise) on every path.",
+    ),
+    "TP215": RuleSpec(
+        "unreachable-except-handler",
+        Severity.MEDIUM,
+        Category.LOGIC,
+        "An earlier handler already catches this exception (a base class); "
+        "move the more specific handler first.",
+    ),
+    "TP216": RuleSpec(
+        "modified-during-iteration",
+        Severity.HIGH,
+        Category.LOGIC,
+        "Iterate over a copy (list(items), items[:], dict(d)) or build a new collection; "
+        "mutating while iterating skips elements or raises RuntimeError.",
+    ),
+    "TP217": RuleSpec(
+        "raise-not-implemented",
+        Severity.HIGH,
+        Category.LOGIC,
+        "Raise NotImplementedError; NotImplemented is a comparison sentinel and raising it "
+        "fails with TypeError.",
+    ),
     "TP301": RuleSpec(
         "eval-used",
         Severity.HIGH,
@@ -216,6 +244,7 @@ RUFF_CANONICAL: dict[str, str] = {
     "S105": "hardcoded-secret",
     "S106": "hardcoded-secret",
     # External-only canonical keys (no native rule) — still merged across tools.
+    "F901": "raise-not-implemented",
     "PLW1510": "subprocess-run-without-check",
     "F821": "undefined-name",
     "PLW0120": "useless-else-on-loop",
@@ -240,10 +269,27 @@ PYLINT_CANONICAL: dict[str, str] = {
     "function-redefined": "function-redefined",
     "eval-used": "eval-used",
     "exec-used": "exec-used",
+    "inconsistent-return-statements": "inconsistent-return",
+    "bad-except-order": "unreachable-except-handler",
+    "modified-iterating-list": "modified-during-iteration",
+    "modified-iterating-dict": "modified-during-iteration",
+    "modified-iterating-set": "modified-during-iteration",
+    "notimplemented-raised": "raise-not-implemented",
     "subprocess-run-check": "subprocess-run-without-check",
     "undefined-variable": "undefined-name",
     "useless-else-on-loop": "useless-else-on-loop",
 }
+
+
+# Canonical rules where TestPilot's native logic is deliberately more precise
+# than the external equivalent (e.g. Ruff S105 matches "token" anywhere in a
+# name, flagging ``TOKEN_URL = "https://..."``). When the native analyser ran
+# successfully, external findings for these rules that it did not confirm are
+# discarded, and the report counts them in ``overridden_external_findings``.
+# ``inconsistent-return``: Pylint R1710 treats an explicit ``return None`` as a
+# value, so it flags functions that always return None; the native rule uses
+# control-flow analysis and knows about non-returning calls.
+NATIVE_AUTHORITATIVE: frozenset[str] = frozenset({"hardcoded-secret", "inconsistent-return"})
 
 
 def native_rule(rule_id: str) -> RuleSpec:
