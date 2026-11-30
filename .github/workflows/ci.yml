@@ -1,0 +1,54 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  quality:
+    name: Lint & test (Python ${{ matrix.python-version }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12", "3.13"]
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: pip
+          cache-dependency-path: pyproject.toml
+
+      - name: Install
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev]"
+
+      - name: Ruff lint
+        run: ruff check backend tests
+
+      - name: Ruff format
+        run: ruff format --check backend tests
+
+      - name: Tests with coverage
+        run: pytest --cov --cov-report=term --cov-report=xml --cov-fail-under=90
+
+      - name: Self-analysis quality gate
+        # TestPilot must not report critical/high issues in its own code.
+        run: |
+          for f in $(git ls-files 'backend/app/*.py'); do
+            testpilot-analyze "$f" --fail-on high --no-pylint > /dev/null || {
+              echo "::error file=$f::TestPilot reported high/critical findings"; testpilot-analyze "$f"; exit 1; }
+          done
