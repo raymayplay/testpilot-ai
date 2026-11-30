@@ -28,6 +28,7 @@ dev = [
 
 [project.scripts]
 testpilot-analyze = "app.cli:main"
+testpilot-benchmark = "app.evaluation.benchmark:main"
 
 [tool.setuptools.packages.find]
 where = ["backend"]
